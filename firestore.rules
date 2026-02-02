@@ -1,0 +1,311 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ==========================================
+    // Helper Functions
+    // ==========================================
+    
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    // Check if user is accessing their own document
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+    
+    // Check if user document exists (use only when necessary)
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    
+    // Get user data - ONLY call when userExists() is confirmed
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    
+    // Get user role - ONLY call when userExists() is confirmed
+    function getUserRole() {
+      return getUserData().role;
+    }
+    
+    // Check if user has specific role (safe version - checks existence first)
+    function hasRole(role) {
+      return isAuthenticated() && userExists() && getUserRole() == role;
+    }
+    
+    // Check if user is admin
+    function isAdmin() {
+      return hasRole('admin');
+    }
+    
+    // Check if user is donor
+    function isDonor() {
+      return hasRole('donor');
+    }
+    
+    // Check if user is patient
+    function isPatient() {
+      return hasRole('patient');
+    }
+    
+    // Check if user is sponsor
+    function isSponsor() {
+      return hasRole('sponsor');
+    }
+    
+    // Validate role value during CREATE (uses request.resource.data)
+    function isValidRole(role) {
+      return role in ['donor', 'patient', 'sponsor', 'admin'];
+    }
+    
+    // ==========================================
+    // Users Collection
+    // ==========================================
+    match /users/{userId} {
+      // READ: Owner can always read their own doc
+      // Admin check is separate to avoid circular dependency
+      // For admin access to other users, we check if the requesting user's doc has role='admin'
+      allow read: if isAuthenticated() && (
+        isOwner(userId) || 
+        (userExists() && getUserRole() == 'admin')
+      );
+      
+      // CREATE: Allow first-time user creation with ownership check only
+      // No role check needed - user doc doesn't exist yet
+      // Validate that role is provided and valid
+      allow create: if isAuthenticated() 
+                    && isOwner(userId) 
+                    && request.resource.data.keys().hasAll(['role'])
+                    && isValidRole(request.resource.data.role);
+      
+      // UPDATE: Owner can update (except role), admin can update anything
+      allow update: if isAuthenticated() 
+                    && ((isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role'])) 
+                    || isAdmin());
+      
+      // DELETE: Admin only
+      allow delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Donors Collection
+    // ==========================================
+    match /donors/{donorId} {
+      // READ: Owner can always read their own doc
+      // Admin can read all, patients can view verified donors
+      allow read: if isAuthenticated() 
+                  && (isOwner(donorId) 
+                  || (userExists() && getUserRole() == 'admin')
+                  || (userExists() && getUserRole() == 'patient' && resource.data.isVerified == true));
+      
+      // CREATE: Owner can create during onboarding - validate role from user doc
+      allow create: if isAuthenticated() 
+                    && isOwner(donorId) 
+                    && userExists() 
+                    && getUserRole() == 'donor';
+      
+      // UPDATE: Owner can update (except protected fields), admin can update anything
+      allow update: if isAuthenticated() 
+                    && ((isOwner(donorId) && isDonor() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isVerified', 'status', 'reliabilityScore'])) 
+                    || isAdmin());
+      
+      // DELETE: Admin only
+      allow delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Patients Collection
+    // ==========================================
+    match /patients/{patientId} {
+      // READ: Owner can always read their own doc, admin can read all
+      allow read: if isAuthenticated() 
+                  && (isOwner(patientId) || (userExists() && getUserRole() == 'admin'));
+      
+      // CREATE: Owner can create during onboarding - validate role from user doc
+      allow create: if isAuthenticated() 
+                    && isOwner(patientId) 
+                    && userExists() 
+                    && getUserRole() == 'patient';
+      
+      // UPDATE: Owner (with patient role) or admin
+      allow update: if isAuthenticated() && ((isOwner(patientId) && isPatient()) || isAdmin());
+      
+      // DELETE: Admin only
+      allow delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Sponsors Collection
+    // ==========================================
+    match /sponsors/{sponsorId} {
+      // READ: Owner can always read their own doc
+      // Admin can read all, donors can view active sponsors
+      allow read: if isAuthenticated() 
+                  && (isOwner(sponsorId) 
+                  || (userExists() && getUserRole() == 'admin')
+                  || (userExists() && getUserRole() == 'donor' && resource.data.status == 'Active'));
+      
+      // CREATE: Owner can create during onboarding - validate role from user doc
+      allow create: if isAuthenticated() 
+                    && isOwner(sponsorId) 
+                    && userExists() 
+                    && getUserRole() == 'sponsor';
+      
+      // UPDATE: Owner (with sponsor role, except protected fields), or admin
+      allow update: if isAuthenticated() 
+                    && ((isOwner(sponsorId) && isSponsor() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['tier', 'status'])) 
+                    || isAdmin());
+      
+      // DELETE: Admin only
+      allow delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Blood Requests Collection
+    // ==========================================
+    match /bloodRequests/{requestId} {
+      // READ: Admin, owner (patient), or donors can see searching requests
+      allow read: if isAuthenticated() 
+                  && (isAdmin() 
+                  || (isPatient() && resource.data.requesterId == request.auth.uid) 
+                  || (isDonor() && resource.data.status == 'Searching'));
+      
+      // CREATE: Patient can create with their own requesterId
+      allow create: if isAuthenticated() 
+                    && isPatient() 
+                    && request.resource.data.requesterId == request.auth.uid;
+      
+      // UPDATE: Admin, owner (patient), or donor accepting a searching request
+      allow update: if isAuthenticated() 
+                    && (isAdmin() 
+                    || (isPatient() && resource.data.requesterId == request.auth.uid) 
+                    || (isDonor() && resource.data.status == 'Searching' && request.resource.data.status == 'Accepted'));
+      
+      // DELETE: Admin only
+      allow delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Donations Collection
+    // ==========================================
+    match /donations/{donationId} {
+      // READ: Admin or donor who owns the donation
+      allow read: if isAuthenticated() 
+                  && (isAdmin() || (isDonor() && resource.data.donorId == request.auth.uid));
+      
+      // CREATE: Donor can create with their own donorId
+      allow create: if isAuthenticated() 
+                    && isDonor() 
+                    && request.resource.data.donorId == request.auth.uid;
+      
+      // UPDATE/DELETE: Admin only
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Campaigns Collection
+    // ==========================================
+    match /campaigns/{campaignId} {
+      // READ: Active campaigns are public, sponsor owns their campaigns, admin sees all
+      allow read: if isAuthenticated() 
+                  && ((resource.data.active == true) 
+                  || (isSponsor() && resource.data.sponsorId == request.auth.uid) 
+                  || isAdmin());
+      
+      // CREATE: Sponsor can create with their own sponsorId
+      allow create: if isAuthenticated() 
+                    && isSponsor() 
+                    && request.resource.data.sponsorId == request.auth.uid;
+      
+      // UPDATE: Admin, sponsor owner, or donor updating claim count
+      allow update: if isAuthenticated() 
+                    && (isAdmin() 
+                    || (isSponsor() && resource.data.sponsorId == request.auth.uid) 
+                    || (isDonor() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedCount', 'updatedAt'])));
+      
+      // DELETE: Admin or sponsor owner
+      allow delete: if isAuthenticated() 
+                    && ((isSponsor() && resource.data.sponsorId == request.auth.uid) || isAdmin());
+    }
+    
+    // ==========================================
+    // Rewards Collection (Marketplace)
+    // ==========================================
+    match /rewards/{rewardId} {
+      // READ: Authenticated users can see active rewards, admin sees all
+      allow read: if isAuthenticated() && ((resource.data.active == true) || isAdmin());
+      
+      // CREATE/UPDATE/DELETE: Admin only
+      allow create, update, delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Point Transactions Collection
+    // ==========================================
+    match /pointTransactions/{transactionId} {
+      // READ: Admin or donor who owns the transaction
+      allow read: if isAuthenticated() 
+                  && (isAdmin() || (isDonor() && resource.data.donorId == request.auth.uid));
+      
+      // CREATE: Donor can create with their own donorId
+      allow create: if isAuthenticated() 
+                    && isDonor() 
+                    && request.resource.data.donorId == request.auth.uid;
+      
+      // UPDATE/DELETE: Admin only
+      allow update, delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Notifications Collection
+    // ==========================================
+    match /notifications/{notificationId} {
+      // READ: Owner can read their notifications, admin can read all
+      allow read: if isAuthenticated() 
+                  && (resource.data.userId == request.auth.uid || isAdmin());
+      
+      // CREATE: System/admin creates notifications, or user creates for themselves
+      allow create: if isAuthenticated() 
+                    && (request.resource.data.userId == request.auth.uid || isAdmin());
+      
+      // UPDATE: Owner can mark as read, admin can update anything
+      allow update: if isAuthenticated() 
+                    && ((resource.data.userId == request.auth.uid 
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])) 
+                    || isAdmin());
+      
+      // DELETE: Owner or admin
+      allow delete: if isAuthenticated() 
+                    && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+    
+    // ==========================================
+    // Hospitals Collection
+    // ==========================================
+    match /hospitals/{hospitalId} {
+      // READ: All authenticated users
+      allow read: if isAuthenticated();
+      
+      // CREATE/UPDATE/DELETE: Admin only
+      allow create, update, delete: if isAdmin();
+    }
+    
+    // ==========================================
+    // Admin Audit Logs Collection
+    // ==========================================
+    match /adminLogs/{logId} {
+      // READ: Admin only - for accountability tracking
+      allow read: if isAdmin();
+      
+      // CREATE: Admin only - logs are created by admin actions
+      allow create: if isAdmin();
+      
+      // UPDATE/DELETE: Never allowed - logs are immutable for audit purposes
+      allow update, delete: if false;
+    }
+  }
+}
